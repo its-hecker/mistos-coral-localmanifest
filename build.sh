@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Name the failing command while the strict preparation steps below run,
+# instead of exiting silently. Switched off before Android's own scripts run.
+mist_build_error() {
+    local status="$1" line="$2" command="$3"
+    printf '[MistOS] Build command failed (exit %s) at line %s: %s\n' "$status" "$line" "$command" >&2
+}
+trap 'mist_build_error "$?" "$LINENO" "$BASH_COMMAND"' ERR
+
 [[ -f build/envsetup.sh ]] || { echo "Run from the MistOS Android 17 checkout root" >&2; exit 1; }
 [[ -f device/google/coral/lineage_coral.mk ]] || { echo "MistOS coral device tree missing" >&2; exit 1; }
 [[ -f vendor/google/coral/coral-vendor.mk ]] || { echo "Coral vendor sources missing" >&2; exit 1; }
@@ -12,6 +20,17 @@ set -euo pipefail
 grep -Fq 'MISTOS_MAINTAINER := "Hecker"' device/google/coral/lineage_coral.mk
 grep -Fq 'TARGET_SUPPORTS_GFU := true' device/google/coral/lineage_coral.mk
 grep -Fq 'TARGET_PROVIDES_FACE_UNLOCK_HAL := true' device/google/coral/lineage_coral.mk
+
+# user | userdebug | eng. mistify only prints "Invalid build type" and still
+# returns success for anything else, so reject a typo here.
+mist_variant="${MIST_BUILD_VARIANT:-userdebug}"
+case "$mist_variant" in
+    user|userdebug|eng) ;;
+    *) echo "Invalid MIST_BUILD_VARIANT '$mist_variant' (use user, userdebug or eng)" >&2; exit 1 ;;
+esac
+if [[ "$mist_variant" == "eng" ]]; then
+    echo "[MistOS] ENG build: unauthenticated root adb for boot debugging. Never publish it."
+fi
 
 echo "Checking MistOS TrickyStore framework compatibility"
 attestation_relative="core/java/android/security/trickystore/AttestationUtils.java"
@@ -48,6 +67,9 @@ fi
 echo "Applying MistOS lock-screen Settings key compatibility fix"
 python3 .repo/local_manifests/tools/repair-mist-settings.py
 
+echo "Preparing MistOS Settings UI helpers and matching framework APIs"
+python3 .repo/local_manifests/tools/repair_mist_settings.py
+
 echo "Preparing floral kernel and KernelSU Next"
 git -C kernel/google/msm-4.14 submodule update --init --recursive
 
@@ -68,42 +90,65 @@ python3 device/google/coral/faceunlock/tools/apply_framework_fixes.py --check
 export WITH_GMS=true
 export MISTOS_MAINTAINER=Hecker
 
-echo "Loading MistOS build environment"
-# Android envsetup scripts are intended to be sourced without errexit: harmless
-# non-zero probes inside upstream setup can otherwise stop this build silently.
+# Android's envsetup.sh and the mistify/mist frontends expect ordinary
+# interactive Bash options. With errexit + pipefail inherited, internal
+# pipelines can return SIGPIPE (141) even though setup succeeded, and nounset
+# trips on variables envsetup leaves unset. Strict mode stays on for the
+# preparation above; from here every step's exit status is checked explicitly.
+trap - ERR
 set +e
+set +u
+set +o pipefail
+
+echo "[MistOS] Sourcing Android environment"
 source build/envsetup.sh
 envsetup_status=$?
-set -e
-
 if ! declare -F mistify >/dev/null || ! declare -F mist >/dev/null; then
-    echo "MistOS environment initialization failed (status: $envsetup_status)" >&2
+    echo "[MistOS] Environment initialization failed (envsetup exit ${envsetup_status}): mistify/mist not defined" >&2
     exit 1
 fi
 if (( envsetup_status != 0 )); then
-    echo "Warning: envsetup returned $envsetup_status; required build functions loaded" >&2
+    echo "[MistOS] Warning: envsetup returned ${envsetup_status}; required build functions loaded" >&2
 fi
 
-echo "Selecting MistOS coral ${MIST_BUILD_VARIANT:-userdebug} target"
-if ! mistify coral "${MIST_BUILD_VARIANT:-userdebug}"; then
-    echo "MistOS coral target selection failed" >&2
-    exit 1
+echo "[MistOS] Selecting coral ${mist_variant}"
+mistify coral "$mist_variant"
+selection_status=$?
+if (( selection_status != 0 )); then
+    echo "[MistOS] mistify coral failed (exit ${selection_status})" >&2
+    exit "$selection_status"
 fi
-if [[ "${TARGET_PRODUCT:-}" != "lineage_coral" ]]; then
-    echo "Unexpected TARGET_PRODUCT after mistify: ${TARGET_PRODUCT:-<unset>}" >&2
+if [[ "${TARGET_PRODUCT:-}" != "lineage_coral" || "${TARGET_BUILD_VARIANT:-}" != "$mist_variant" ]]; then
+    echo "[MistOS] Unexpected target after mistify: ${TARGET_PRODUCT:-<unset>}-${TARGET_BUILD_VARIANT:-<unset>} (wanted lineage_coral-${mist_variant})" >&2
     exit 1
 fi
 
-echo "Final MistOS Settings source repair and verification"
-python3 .repo/local_manifests/tools/repair-mist-settings.py
+echo "[MistOS] Final Settings source repair and verification"
+if ! python3 .repo/local_manifests/tools/repair-mist-settings.py; then
+    echo "[MistOS] Lock-screen Settings repair failed" >&2
+    exit 1
+fi
 
 mist_lock_src="packages/apps/Settings/Mistify/src/org/mist/settings/fragments/lockscreen/LockScreen.java"
 if grep -Eq 'Settings\.(Secure\.(LOCK_SCREEN_STACKED_NOTIFICATIONS|LOCK_SCREEN_MOTO_COMPACT_NOTIFICATIONS)|System\.NOTIFICATION_ICONS_CENTER_ALIGNED)' "$mist_lock_src"; then
     echo "FATAL: MistOS Settings source still references missing framework symbols: $mist_lock_src" >&2
     exit 1
 fi
-grep -n -A 4 -B 1 'mStackedNotifications = findPreference' "$mist_lock_src"
+if ! grep -n -A 4 -B 1 'mStackedNotifications = findPreference' "$mist_lock_src"; then
+    echo "FATAL: expected lock-screen preference lookup not found in $mist_lock_src" >&2
+    exit 1
+fi
 echo "VERIFIED: MistOS Settings source uses supported setting key strings"
 
-echo "Starting MistOS coral compilation"
+echo "[MistOS] Starting ROM compilation (lineage_coral-${TARGET_RELEASE:-?}-${mist_variant})"
 mist b
+build_status=$?
+if (( build_status != 0 )); then
+    echo "[MistOS] ROM compilation failed (exit ${build_status})" >&2
+    exit "$build_status"
+fi
+echo "[MistOS] Compilation command completed successfully"
+echo "[MistOS] Output: ${ANDROID_PRODUCT_OUT:-out/target/product/coral}"
+if [[ "$mist_variant" == "eng" ]]; then
+    echo "[MistOS] ENG build is for boot debugging only. Never publish it."
+fi

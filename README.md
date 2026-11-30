@@ -26,7 +26,7 @@ repo sync -c --fail-fast --no-clone-bundle --no-tags -j4
 USE_RBE=true MIST_BUILD_VARIANT=userdebug bash .repo/local_manifests/build.sh 2>&1 | tee ~/mistos-coral-build.log
 ```
 
-The helper checks source paths, initializes KernelSU submodule, attempts vendor LFS retrieval, verifies original GCam APK assets, verifies any missing Google-services Git LFS blobs, runs guarded Face HIDL challenge/pose fixes, then calls `mistify coral userdebug` and `mist b`.
+The helper checks source paths, repairs known MistOS framework/Settings API mismatches (TrickyStore, lock-screen keys, Settings UI helpers), initializes KernelSU submodule, attempts vendor LFS retrieval, verifies original GCam APK assets, verifies any missing Google-services Git LFS blobs, runs guarded Face HIDL challenge/pose fixes, then calls `mistify coral $MIST_BUILD_VARIANT` (default `userdebug`) and `mist b`.
 
 ## Existing checkout
 
@@ -38,6 +38,27 @@ USE_RBE=true MIST_BUILD_VARIANT=userdebug bash .repo/local_manifests/build.sh 2>
 ```
 
 For a `user` target set `MIST_BUILD_VARIANT=user`.
+
+## Engineering (`eng`) build for boot debugging
+
+`user` and `userdebug` builds keep secure adb (MistOS init only relaxes it when `persist.sys.mist_debug_enabled=1`), so adb is unauthorized while a boot hangs. An `eng` build sets that property in `vendor/lineage/config/common.mk` and gives unauthenticated root adb:
+
+```bash
+cd ~/mistos-coral
+git -C .repo/local_manifests pull --ff-only
+repo sync -c --fail-fast --no-clone-bundle --no-tags -j4
+MIST_BUILD_VARIANT=eng bash .repo/local_manifests/build.sh 2>&1 | tee ~/mistos-coral-eng-build.log
+```
+
+Add `USE_RBE=true` in front only when building on ServerHive. If the flashed build hangs at the boot logo:
+
+```bash
+adb wait-for-device
+adb shell dmesg > mistos-coral-dmesg.txt
+adb logcat -b all -d > mistos-coral-logcat.txt
+```
+
+Never publish an `eng` build. The device tree drops Pixel's eng-only Wi-Fi debug sepolicy (it needs a `logger_app` type this tree lacks, so `eng` would not compile) and installs a privapp allowlist for GoogleParts (the same missing allowlist aborted system_server at boot on DerpFest; not yet boot-tested on MistOS).
 
 ## Known limitations
 
